@@ -39,6 +39,18 @@ env:
   SEMGREP_IMAGE: "semgrep/semgrep:1.189.0@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40"
   ZIZMOR_VERSION: "1.33.1"
   ZIZMOR_SHA256: "49eb92a95347e7da58c3123e4d5b297dbb6fe8ecc328e9db68df14c08e25e151"
+  # Input: one or more Trivy JSON reports (jq -s). Output: one record per package and CVE,
+  # most severe first, with all files or Dockerfiles that contain it.
+  VULN_DEDUP_JQ: >-
+    def rank: {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}[.] // 4;
+    [ .[] | (.Dockerfile // null) as $df | .Results[]? | ($df // .Target) as $t | (.Class // "") as $c
+      | .Vulnerabilities[]?
+      | { key: ((.PkgName | ascii_downcase | gsub("_"; "-")) + "|" + .VulnerabilityID),
+          sev: .Severity, pkg: .PkgName, inst: .InstalledVersion, fix: (.FixedVersion // ""),
+          id: .VulnerabilityID, target: $t, class: $c } ]
+    | group_by(.key)
+    | map(.[0] + {targets: (map(.target) | unique | join(", "))})
+    | sort_by((.sev | rank), (.pkg | ascii_downcase))
 
 jobs:
   baseline-files:
@@ -196,17 +208,22 @@ jobs:
           "$RUNNER_TEMP/trivy" fs --scanners vuln,misconfig --severity HIGH,CRITICAL \
             --ignore-unfixed --format json --output "$RUNNER_TEMP/trivy.json" --exit-code 0 .
           "$RUNNER_TEMP/trivy" convert --format table "$RUNNER_TEMP/trivy.json"
-          vulns=$(jq '[.Results[]?.Vulnerabilities[]?] | length' "$RUNNER_TEMP/trivy.json")
+          # One finding per package and CVE, also when several files list the package
+          # (for example poetry.lock and an exported requirements.txt).
+          jq -s "$VULN_DEDUP_JQ" "$RUNNER_TEMP/trivy.json" > "$RUNNER_TEMP/vulns.json"
+          vulns=$(jq 'length' "$RUNNER_TEMP/vulns.json")
+          raw=$(jq '[.Results[]?.Vulnerabilities[]?] | length' "$RUNNER_TEMP/trivy.json")
           miscfg=$(jq '[.Results[]?.Misconfigurations[]? | select(.Status == "FAIL")] | length' "$RUNNER_TEMP/trivy.json")
           {
             echo "## Dependencies and config (Trivy fs)"
             echo
-            echo "HIGH and CRITICAL only, fixed versions only. Vulnerabilities: **$vulns**. Misconfigurations: **$miscfg**."
+            echo "HIGH and CRITICAL only, fixed versions only."
+            echo "Vulnerabilities: **$vulns** (one per package and CVE; $raw before deduplication). Misconfigurations: **$miscfg**."
             echo
             if [ "$vulns" -gt 0 ]; then
-              echo "| Severity | Package | Installed | Fixed | ID | File |"
+              echo "| Severity | Package | Installed | Fixed | ID | Files |"
               echo "| --- | --- | --- | --- | --- | --- |"
-              jq -r '.Results[]? | .Target as $t | .Vulnerabilities[]? | "| \(.Severity) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion) | \(.VulnerabilityID) | `\($t)` |"' "$RUNNER_TEMP/trivy.json" | head -200
+              jq -r '.[] | "| \(.sev) | \(.pkg) | \(.inst) | \(.fix) | \(.id) | `\(.targets)` |"' "$RUNNER_TEMP/vulns.json" | head -200
               echo
             fi
             if [ "$miscfg" -gt 0 ]; then
@@ -251,11 +268,17 @@ jobs:
         env:
           FILES: ${{ steps.detect.outputs.files }}
         run: |
-          echo "## Container images (Trivy image)" >> "$GITHUB_STEP_SUMMARY"
-          echo >> "$GITHUB_STEP_SUMMARY"
-          echo "| Dockerfile | Build | HIGH/CRITICAL (fixed) |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
-          total=0
+          # The findings of the Trivy fs job. A language package in an image that the fs job
+          # already reports is not reported again here.
+          "$RUNNER_TEMP/trivy" fs --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            --format json --output "$RUNNER_TEMP/fs.json" --exit-code 0 --quiet .
+          jq -s "$VULN_DEDUP_JQ | map(.key)" "$RUNNER_TEMP/fs.json" > "$RUNNER_TEMP/fs-keys.json"
+          {
+            echo "## Container images (Trivy image)"
+            echo
+            echo "| Dockerfile | Build |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
           i=0
           while IFS= read -r f; do
             i=$((i + 1))
@@ -264,22 +287,47 @@ jobs:
             # Try the Dockerfile folder as the build context first, then the repo root.
             if ! docker build -q -f "$f" -t "$tag" "$ctx" > /dev/null; then
               if [ "$ctx" = "." ] || ! docker build -q -f "$f" -t "$tag" . > /dev/null; then
-                echo "| \`$f\` | **failed** | - |" >> "$GITHUB_STEP_SUMMARY"
+                echo "| \`$f\` | **failed** |" >> "$GITHUB_STEP_SUMMARY"
                 echo "::warning::docker build failed for $f. The image was not scanned."
                 continue
               fi
             fi
             "$RUNNER_TEMP/trivy" image --severity HIGH,CRITICAL --ignore-unfixed \
-              --format json --output "$RUNNER_TEMP/img-$i.json" --exit-code 0 "$tag"
-            "$RUNNER_TEMP/trivy" convert --format table "$RUNNER_TEMP/img-$i.json"
-            n=$(jq '[.Results[]?.Vulnerabilities[]?] | length' "$RUNNER_TEMP/img-$i.json")
-            total=$((total + n))
-            echo "| \`$f\` | ok | $n |" >> "$GITHUB_STEP_SUMMARY"
+              --format json --output "$RUNNER_TEMP/img-$i.raw.json" --exit-code 0 "$tag"
+            "$RUNNER_TEMP/trivy" convert --format table "$RUNNER_TEMP/img-$i.raw.json"
+            jq --arg df "$f" '. + {Dockerfile: $df}' "$RUNNER_TEMP/img-$i.raw.json" > "$RUNNER_TEMP/img-$i.json"
+            echo "| \`$f\` | ok |" >> "$GITHUB_STEP_SUMMARY"
           done <<< "$FILES"
           echo >> "$GITHUB_STEP_SUMMARY"
-          echo "The job log has the full table per image." >> "$GITHUB_STEP_SUMMARY"
-          if [ "$total" -gt 0 ]; then
-            echo "::warning::Trivy found $total image vulnerabilities. See the job log."
+          shopt -s nullglob
+          imgs=("$RUNNER_TEMP"/img-*[0-9].json)
+          if [ "${#imgs[@]}" -eq 0 ]; then
+            echo "No image was built. Nothing to report." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          jq -s "$VULN_DEDUP_JQ" "${imgs[@]}" \
+            | jq --slurpfile fs "$RUNNER_TEMP/fs-keys.json" \
+                'map(. + {in_fs: (.class == "lang-pkgs" and (.key as $k | $fs[0] | index($k) != null))})' \
+            > "$RUNNER_TEMP/img-vulns.json"
+          os=$(jq '[.[] | select(.class == "os-pkgs")] | length' "$RUNNER_TEMP/img-vulns.json")
+          lang=$(jq '[.[] | select(.class != "os-pkgs" and (.in_fs | not))] | length' "$RUNNER_TEMP/img-vulns.json")
+          dup=$(jq '[.[] | select(.in_fs)] | length' "$RUNNER_TEMP/img-vulns.json")
+          new=$((os + lang))
+          {
+            echo "HIGH and CRITICAL only, fixed versions only, one per package and CVE."
+            echo "OS packages: **$os**. Language packages not in the Trivy fs job: **$lang**."
+            echo "Not repeated here because the Trivy fs job reports them: $dup."
+            echo
+            if [ "$new" -gt 0 ]; then
+              echo "| Severity | Type | Package | Installed | Fixed | ID | Dockerfile |"
+              echo "| --- | --- | --- | --- | --- | --- | --- |"
+              jq -r '.[] | select(.in_fs | not) | "| \(.sev) | \(if .class == "os-pkgs" then "OS" else "language" end) | \(.pkg) | \(.inst) | \(.fix) | \(.id) | `\(.targets)` |"' "$RUNNER_TEMP/img-vulns.json" | head -200
+              echo
+            fi
+            echo "The job log has the full Trivy table per image."
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$new" -gt 0 ]; then
+            echo "::warning::Trivy found $new image vulnerabilities that the fs job does not report. See the job summary."
             if [ "$BLOCKING" = true ]; then exit 1; fi
           fi
 

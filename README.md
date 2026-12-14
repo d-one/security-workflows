@@ -11,7 +11,7 @@ The central security scan for the `d-one` organization. The plan is in the inter
 | secrets | gitleaks 8.30.1 | Secrets in the commits of the PR or the push |
 | code | Semgrep CE 1.189.0 (`p/default`, `p/python`) | Insecure code patterns that the PR adds |
 | dependencies and config | Trivy 0.77.0 `fs` | HIGH and CRITICAL vulnerabilities with a fix, and misconfigurations in Terraform, Dockerfiles and Kubernetes manifests |
-| container images | Trivy 0.77.0 `image` | Vulnerable OS packages in each image built from a tracked `Dockerfile` |
+| container images | Trivy 0.77.0 `image` | Vulnerable OS packages in each image built from a tracked `Dockerfile`, and language packages that the fs job does not report |
 | workflows | zizmor 1.33.1 (offline) | Unsafe GitHub Actions workflows |
 | notebook outputs | Python | Jupyter notebooks that contain cell outputs |
 
@@ -34,6 +34,12 @@ jobs:
 
 Later, an org ruleset runs this workflow as a required workflow in all repos. The repo
 file is then not necessary.
+
+## Counts
+
+The Trivy jobs count each package and CVE once. A package in `poetry.lock` and in an
+exported `requirements.txt` is one finding. The image job does not repeat a language package
+that the fs job reports.
 
 ## Modes
 
