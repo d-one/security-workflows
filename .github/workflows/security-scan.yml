@@ -261,10 +261,13 @@ jobs:
             i=$((i + 1))
             ctx=$(dirname "$f")
             tag="scan-target-$i:${GITHUB_SHA}"
+            # Try the Dockerfile folder as the build context first, then the repo root.
             if ! docker build -q -f "$f" -t "$tag" "$ctx" > /dev/null; then
-              echo "| \`$f\` | **failed** | - |" >> "$GITHUB_STEP_SUMMARY"
-              echo "::warning::docker build failed for $f. The image was not scanned."
-              continue
+              if [ "$ctx" = "." ] || ! docker build -q -f "$f" -t "$tag" . > /dev/null; then
+                echo "| \`$f\` | **failed** | - |" >> "$GITHUB_STEP_SUMMARY"
+                echo "::warning::docker build failed for $f. The image was not scanned."
+                continue
+              fi
             fi
             "$RUNNER_TEMP/trivy" image --severity HIGH,CRITICAL --ignore-unfixed \
               --format json --output "$RUNNER_TEMP/img-$i.json" --exit-code 0 "$tag"
@@ -293,6 +296,8 @@ jobs:
           echo "zizmor==${ZIZMOR_VERSION} --hash=sha256:${ZIZMOR_SHA256}" > "$RUNNER_TEMP/req.txt"
           python3 -m pip install --quiet --user --require-hashes --only-binary :all: -r "$RUNNER_TEMP/req.txt"
       - name: Scan the GitHub Actions workflows
+        env:
+          NO_COLOR: "1"  # plain text in the job summary
         run: |
           if [ ! -d .github ]; then
             echo "No .github folder. Nothing to scan." >> "$GITHUB_STEP_SUMMARY"
