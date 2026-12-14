@@ -6,8 +6,12 @@
 #   2. An org ruleset sets it as a required workflow (rollout phase). The ruleset passes
 #      no inputs, so the defaults below apply.
 #
-# Mode: report-only by default. The jobs show findings in the job summary and as warnings,
-# but they do not fail. Set `blocking: true` to make findings fail the job.
+# Mode:
+#   - Always blocking: secrets (gitleaks), Semgrep ERROR findings that the PR adds, a missing
+#     dependabot.yml, and notebooks with outputs. These check only new changes, or they are
+#     quick to fix.
+#   - Report-only by default: Trivy fs, Trivy image and zizmor. They scan the whole repo, so
+#     they also report old findings. Set `blocking: true` to make them fail the job too.
 #
 # Safety rules (see github-org-security-plan.md, section 3.4):
 #   - Each action is pinned to a full commit SHA. Each image is pinned to a digest.
@@ -19,7 +23,7 @@ on:
   workflow_call:
     inputs:
       blocking:
-        description: "Fail the job when a scanner finds an issue."
+        description: "Also fail on Trivy and zizmor findings. The other jobs always fail on a finding."
         type: boolean
         default: false
   pull_request:
@@ -30,7 +34,8 @@ permissions:
   contents: read
 
 env:
-  # inputs.blocking is empty when the workflow runs as a required workflow.
+  # Applies to Trivy and zizmor only. inputs.blocking is empty when the workflow runs as a
+  # required workflow.
   BLOCKING: ${{ inputs.blocking && 'true' || 'false' }}
   GITLEAKS_VERSION: "8.30.1"
   GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
@@ -74,7 +79,7 @@ jobs:
             echo "| \`.github/dependabot.yml\` | present |" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "| \`.github/dependabot.yml\` | **missing** |" >> "$GITHUB_STEP_SUMMARY"
-            echo "::warning::Missing .github/dependabot.yml. See the D ONE security guide."
+            echo "::error::Missing .github/dependabot.yml. See the D ONE security guide."
             missing=1
           fi
           if [ -f .pre-commit-config.yaml ] && grep -q gitleaks .pre-commit-config.yaml; then
@@ -83,7 +88,7 @@ jobs:
             echo "| gitleaks pre-commit hook | **missing** (not enforced) |" >> "$GITHUB_STEP_SUMMARY"
             echo "::notice::No gitleaks hook in .pre-commit-config.yaml."
           fi
-          if [ "$missing" = 1 ] && [ "$BLOCKING" = true ]; then exit 1; fi
+          if [ "$missing" = 1 ]; then exit 1; fi
 
   gitleaks:
     name: secrets (gitleaks)
@@ -135,8 +140,8 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" = 1 ]; then
-            echo "::warning::gitleaks found $count possible secrets. See the job summary."
-            if [ "$BLOCKING" = true ]; then exit 1; fi
+            echo "::error::gitleaks found $count possible secrets. Rotate each real secret. See the job summary."
+            exit 1
           elif [ "$rc" != 0 ]; then
             echo "::error::gitleaks failed with exit code $rc."
             exit "$rc"
@@ -176,7 +181,7 @@ jobs:
             echo
             if [ -n "$PR_BASE" ]; then echo "Only findings that this PR adds."; else echo "All findings in the branch."; fi
             echo
-            echo "ERROR: **$errors**. WARNING: **$warnings**. Only ERROR blocks in blocking mode."
+            echo "ERROR: **$errors**. WARNING: **$warnings**. ERROR findings block the merge."
             echo
             if [ "$((errors + warnings))" -gt 0 ]; then
               echo "| Severity | Rule | File | Line |"
@@ -185,8 +190,8 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$errors" -gt 0 ]; then
-            echo "::warning::Semgrep found $errors ERROR findings. See the job summary."
-            if [ "$BLOCKING" = true ]; then exit 1; fi
+            echo "::error::Semgrep found $errors ERROR findings. See the job summary."
+            exit 1
           fi
 
   trivy-fs:
@@ -408,6 +413,5 @@ jobs:
               summary.write("| Notebook | Cells with output |\n| --- | --- |\n")
               for f, n in dirty:
                   summary.write(f"| `{f}` | {n} |\n")
-              print(f"::warning::{len(dirty)} notebooks contain outputs. See the job summary.")
-              if os.environ.get("BLOCKING") == "true":
-                  sys.exit(1)
+              print(f"::error::{len(dirty)} notebooks contain outputs. Run nbstripout. See the job summary.")
+              sys.exit(1)

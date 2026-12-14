@@ -43,8 +43,12 @@ that the fs job reports.
 
 ## Modes
 
-- Report-only (default): the jobs write the findings to the job summary. They do not fail.
-- Blocking: set `with: { blocking: true }`. A finding then fails the job.
+- Always blocking: secrets (gitleaks), Semgrep `ERROR` findings that the PR adds, a missing
+  `dependabot.yml`, and notebooks with outputs.
+- Report-only by default: Trivy fs, Trivy image and zizmor. They scan the whole repo, so they
+  also report old findings. Set `with: { blocking: true }` to make them fail too.
+
+A failing job blocks a merge only if a ruleset requires the check.
 
 ## Accepted findings
 
