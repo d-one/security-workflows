@@ -14,6 +14,7 @@ The central security scan for the `d-one` organization. The plan is in the inter
 | container images | Trivy 0.77.0 `image` | Vulnerable OS packages in each image built from a tracked `Dockerfile`, and language packages that the fs job does not report |
 | workflows | zizmor 1.33.1 (offline) | Unsafe GitHub Actions workflows |
 | notebook outputs | Python | Jupyter notebooks that contain cell outputs |
+| signed commits | GitHub API | New commits without a verified signature or without an `@d-one.ai` email (bots are exempt) |
 
 ## How to use it
 
@@ -46,7 +47,8 @@ that the fs job reports.
 - Always blocking: secrets (gitleaks), Semgrep `ERROR` findings that the PR adds, a missing
   `dependabot.yml`, and notebooks with outputs.
 - Report-only by default: Trivy fs, Trivy image and zizmor. They scan the whole repo, so they
-  also report old findings. Set `with: { blocking: true }` to make them fail too.
+  also report old findings. The signed-commit check is also report-only, until each developer
+  has a signing key. Set `with: { blocking: true }` to make them fail too.
 
 A failing job blocks a merge only if a ruleset requires the check.
 

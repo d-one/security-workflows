@@ -10,8 +10,9 @@
 #   - Always blocking: secrets (gitleaks), Semgrep ERROR findings that the PR adds, a missing
 #     dependabot.yml, and notebooks with outputs. These check only new changes, or they are
 #     quick to fix.
-#   - Report-only by default: Trivy fs, Trivy image and zizmor. They scan the whole repo, so
-#     they also report old findings. Set `blocking: true` to make them fail the job too.
+#   - Report-only by default: Trivy fs, Trivy image and zizmor (they scan the whole repo, so
+#     they also report old findings), and the signed-commit check (until each developer has a
+#     signing key). Set `blocking: true` to make them fail the job too.
 #
 # Safety rules (see github-org-security-plan.md, section 3.4):
 #   - Each action is pinned to a full commit SHA. Each image is pinned to a digest.
@@ -23,9 +24,13 @@ on:
   workflow_call:
     inputs:
       blocking:
-        description: "Also fail on Trivy and zizmor findings. The other jobs always fail on a finding."
+        description: "Also fail on Trivy, zizmor and commit check findings. The other jobs always fail on a finding."
         type: boolean
         default: false
+      email-domain:
+        description: "Email domain that each commit author must use."
+        type: string
+        default: "d-one.ai"
   pull_request:
   push:
     branches: [main]
@@ -375,6 +380,78 @@ jobs:
           elif [ "$rc" != 0 ]; then
             echo "::error::zizmor failed with exit code $rc."
             exit "$rc"
+          fi
+
+  commits:
+    name: signed commits (d-one email)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check signature and email of each new commit
+        env:
+          GH_TOKEN: ${{ github.token }}  # read-only (contents: read), for the compare API
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+          DOMAIN: ${{ inputs.email-domain || 'd-one.ai' }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            BASE="$PR_BASE"; HEAD="$PR_HEAD"
+          else
+            BASE="$PUSH_BEFORE"; HEAD="$PUSH_AFTER"
+          fi
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            echo "New branch or manual run: no commit range. Nothing to check." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # The compare API returns at most 250 commits.
+          gh api "repos/$REPO/compare/$BASE...$HEAD" --jq '.commits' > "$RUNNER_TEMP/commits.json"
+          # Rules for each commit, except bot commits (login ends with [bot]):
+          #   1. GitHub shows the signature as verified.
+          #   2. The author email is on the d-one domain.
+          #   3. The committer email is on the d-one domain, or noreply@github.com
+          #      (GitHub signs commits made in the web UI with this committer).
+          jq --arg d "@$DOMAIN" '
+            map({
+              sha: .sha[0:7],
+              login: (.author.login // "-"),
+              author: .commit.author.email,
+              committer: .commit.committer.email,
+              verified: .commit.verification.verified,
+              reason: .commit.verification.reason
+            }
+            | . + {bot: (.login | endswith("[bot]"))}
+            | . + {problems: (if .bot then [] else
+                ([if .verified then empty else "not signed (\(.reason))" end]
+                 + [if (.author | ascii_downcase | endswith($d)) then empty else "author email" end]
+                 + [if (.committer | ascii_downcase | endswith($d)) or .committer == "noreply@github.com"
+                    then empty else "committer email" end]) end)})' \
+            "$RUNNER_TEMP/commits.json" > "$RUNNER_TEMP/checked.json"
+          total=$(jq 'length' "$RUNNER_TEMP/checked.json")
+          bad=$(jq '[.[] | select(.problems | length > 0)] | length' "$RUNNER_TEMP/checked.json")
+          {
+            echo "## Signed commits (d-one email)"
+            echo
+            echo "Each commit needs a verified signature and an \`@$DOMAIN\` email. Bot commits are exempt."
+            echo "Commits checked: **$total**. With a problem: **$bad**."
+            echo
+            if [ "$bad" -gt 0 ]; then
+              echo "| Commit | GitHub user | Author email | Problem |"
+              echo "| --- | --- | --- | --- |"
+              jq -r '.[] | select(.problems | length > 0) | "| `\(.sha)` | \(.login) | `\(.author)` | \(.problems | join(", ")) |"' "$RUNNER_TEMP/checked.json"
+              echo
+              echo "How to fix: add a signing key to your GitHub account, verify your \`@$DOMAIN\` email there,"
+              echo "and sign your commits. SSH signing: \`git config --global gpg.format ssh\`,"
+              echo "\`git config --global user.signingkey ~/.ssh/id_ed25519.pub\`, \`git config --global commit.gpgsign true\`."
+              echo "Then add the same public key on GitHub as a **signing key**."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$bad" -gt 0 ]; then
+            echo "::warning::$bad of $total commits are not signed or do not use an @$DOMAIN email. See the job summary."
+            if [ "$BLOCKING" = true ]; then exit 1; fi
           fi
 
   notebooks:
