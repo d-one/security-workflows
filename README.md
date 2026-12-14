@@ -1,0 +1,64 @@
+# security-workflows
+
+The central security scan for the `d-one` organization. The plan is in the internal document
+"GitHub org security plan: `d-one`".
+
+## What it scans
+
+| Job | Tool | Finds |
+| --- | --- | --- |
+| baseline files | shell | A missing `.github/dependabot.yml` or gitleaks pre-commit hook |
+| secrets | gitleaks 8.30.1 | Secrets in the commits of the PR or the push |
+| code | Semgrep CE 1.189.0 (`p/default`, `p/python`) | Insecure code patterns that the PR adds |
+| dependencies and config | Trivy 0.77.0 `fs` | HIGH and CRITICAL vulnerabilities with a fix, and misconfigurations in Terraform, Dockerfiles and Kubernetes manifests |
+| container images | Trivy 0.77.0 `image` | Vulnerable OS packages in each image built from a tracked `Dockerfile` |
+| workflows | zizmor 1.33.1 (offline) | Unsafe GitHub Actions workflows |
+| notebook outputs | Python | Jupyter notebooks that contain cell outputs |
+
+## How to use it
+
+Add this file to a repo as `.github/workflows/security-scan.yml`:
+
+```yaml
+name: security-scan
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  security-scan:
+    uses: d-one/security-workflows/.github/workflows/security-scan.yml@<FULL_SHA> # v0.1.0
+```
+
+Later, an org ruleset runs this workflow as a required workflow in all repos. The repo
+file is then not necessary.
+
+## Modes
+
+- Report-only (default): the jobs write the findings to the job summary. They do not fail.
+- Blocking: set `with: { blocking: true }`. A finding then fails the job.
+
+## Accepted findings
+
+| Tool | File |
+| --- | --- |
+| gitleaks | `.gitleaksignore` (one fingerprint per line) |
+| Semgrep | `.semgrepignore`, or a `# nosemgrep: <rule-id>` comment |
+| Trivy | `.trivyignore` |
+
+Give a reason and an expiry date for each entry.
+
+## When gitleaks finds a secret
+
+A secret in a pushed commit is exposed. Rotate the secret. Removal of the commit is not
+sufficient, because clones, forks and caches keep it.
+
+## Safety rules
+
+- Each action is pinned to a full commit SHA. Each image is pinned to a digest.
+- Each downloaded binary is verified with its SHA-256 checksum.
+- The jobs have read-only permissions and get no secrets.
+- Do not use Trivy 0.69.4 or the `aquasecurity/trivy-action` tags from March 2026
+  (CVE-2026-33634).
